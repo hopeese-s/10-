@@ -5,6 +5,10 @@
 
 const { applyLineTheme, markThemed, ui: lineUi } = require('./services/lineTheme');
 const { parseDueDate, dueLabel } = require('./services/dueDate');
+const { translateLineMessage, userText } = require('./services/lineI18n');
+const { AsyncLocalStorage } = require('async_hooks');
+// Which LINE user the current webhook event came from, so replies use their language
+const lineEventContext = new AsyncLocalStorage();
 const http = require('http');
 const https = require('https');
 const dns = require('dns');
@@ -173,6 +177,7 @@ let store = {
   _pushSubscriptions: {}, // { [userId]: [subscriptionObjects] }
   _lineUsers: {},         // { [lineUserId]: userId }
   _userLine: {},          // { [userId]: lineUserId }
+  _lineLang: {},          // { [lineUserId]: 'th' | 'en' }
   _vapid: null
 };
 
@@ -187,6 +192,7 @@ try {
       _pushSubscriptions: loaded._pushSubscriptions || {},
       _lineUsers: loaded._lineUsers || {},
       _userLine: loaded._userLine || {},
+      _lineLang: loaded._lineLang || {},
       _vapid: loaded._vapid || null,
       ...loaded
     };
@@ -452,6 +458,7 @@ const dbAdapter = {
           store._pushSubscriptions = { ...store._pushSubscriptions, ...(authData._pushSubscriptions || {}) };
           store._lineUsers = { ...store._lineUsers, ...(authData._lineUsers || {}) };
           store._userLine = { ...store._userLine, ...(authData._userLine || {}) };
+          store._lineLang = { ...(store._lineLang || {}), ...(authData._lineLang || {}) };
           if (authData._vapid && authData._vapid.publicKey && authData._vapid.privateKey) {
             vapidKeys = authData._vapid;
             store._vapid = authData._vapid;
@@ -571,6 +578,7 @@ const dbAdapter = {
         _pushSubscriptions: store._pushSubscriptions || {},
         _lineUsers: store._lineUsers || {},
         _userLine: store._userLine || {},
+        _lineLang: store._lineLang || {},
         _vapid: store._vapid || vapidKeys
       };
 
@@ -1264,13 +1272,26 @@ async function generateIcsCalendar(userId, includeRoutines = false, includeStudy
 }
 
 // ─── LINE Messaging API Client & Flex Message Builders ────────
+// LINE language per LINE account; Thai unless the person switched to English
+function getLineLang(lineUserId) {
+  return (lineUserId && store._lineLang && store._lineLang[lineUserId]) === 'en' ? 'en' : 'th';
+}
+
+// Text → message object, translated for the reader, then given the house look
+function prepareLineMessages(messages, lang) {
+  return (Array.isArray(messages) ? messages : [messages])
+    .map(m => typeof m === 'string' ? { type: 'text', text: m } : m)
+    .map(m => applyLineTheme(translateLineMessage(m, lang)));
+}
+
 async function sendLineReply(replyToken, messages) {
   if (!hasLine || !replyToken) {
     console.warn('⚠️ Cannot send LINE reply: hasLine =', hasLine, 'replyToken =', Boolean(replyToken));
     return false;
   }
   try {
-    const msgs = (Array.isArray(messages) ? messages : [messages]).map(m => typeof m === 'string' ? { type: 'text', text: m } : applyLineTheme(m));
+    const ctx = lineEventContext.getStore();
+    const msgs = prepareLineMessages(messages, getLineLang(ctx && ctx.lineUserId));
     const res = await fetch('https://api.line.me/v2/bot/message/reply', {
       method: 'POST',
       headers: {
@@ -1298,7 +1319,7 @@ async function sendLinePush(toUserId, messages) {
     return { ok: false, status: 400, error: 'LINE_CHANNEL_ACCESS_TOKEN หรือ toUserId ไม่ถูกต้อง' };
   }
   try {
-    const msgs = (Array.isArray(messages) ? messages : [messages]).map(m => typeof m === 'string' ? { type: 'text', text: m } : applyLineTheme(m));
+    const msgs = prepareLineMessages(messages, getLineLang(toUserId));
     const res = await fetch('https://api.line.me/v2/bot/message/push', {
       method: 'POST',
       headers: {
@@ -1896,7 +1917,7 @@ function buildScheduleFlex(dayTitle, dateStr, classesList, routineList, extra = 
   if (oneTime.length) {
     body.push(U.label(oneTime.some(o => o.isExam) ? 'สอบ / นัดครั้งเดียว' : 'นัดครั้งเดียว', 'none'));
     oneTime.forEach(o => body.push(U.timeRow({
-      start: o.start, end: o.end, title: o.title,
+      start: o.start, end: o.end, title: o.isExam ? o.title : userText(o.title),
       sub: o.isExam ? `ห้อง ${o.room} · ที่นั่ง ${o.seat}` : (o.room || ''),
       tag: o.isExam ? 'FINAL EXAM' : 'ครั้งเดียว', tone: o.isExam ? 'danger' : 'accent'
     })));
@@ -2248,7 +2269,7 @@ function buildTaskAddedFlex(task, totalPending) {
   const due = taskDue(task);
   const body = [
     U.card([
-      { type: 'text', text: task.title || 'งาน', size: 'md', weight: 'bold', color: U.C.ink, wrap: true },
+      { type: 'text', text: userText(task.title) || 'งาน', size: 'md', weight: 'bold', color: U.C.ink, wrap: true },
       ...(due ? [
         { type: 'text', text: dueLabel(due, bangkokDateStr(0)), size: 'sm', weight: 'bold', color: U.C.accent, margin: 'sm', wrap: true }
       ] : task.dueDate ? [
@@ -2272,7 +2293,7 @@ function buildTaskAddedFlex(task, totalPending) {
   body.push(U.note(`งานค้างทั้งหมด ${totalPending} รายการ`, 'md'));
   return {
     type: 'flex',
-    altText: `เพิ่มงานแล้ว: ${task.title}${due ? ` (${dueLabel(due, bangkokDateStr(0))})` : ''}`,
+    altText: `เพิ่มงานแล้ว: ${userText(task.title)}${due ? ` (${dueLabel(due, bangkokDateStr(0))})` : ''}`,
     contents: U.bubble({
       eyebrow: 'TASK ADDED',
       title: 'เพิ่มงานแล้ว',
@@ -2462,7 +2483,7 @@ function buildExamReminderFlex(ex, when) {
   const head = isTomorrow ? `พรุ่งนี้สอบ ${ex.code}` : `อีก 1 ชั่วโมงสอบ ${ex.code}`;
   return {
     type: 'flex',
-    altText: `${head} ${ex.start} น. ห้อง ${ex.room} ที่นั่ง ${ex.seat}`,
+    altText: `${head} · ${ex.start} น. · ห้อง ${ex.room} · ที่นั่ง ${ex.seat}`,
     contents: examBubble('EXAM REMINDER', head, examCourseName(ex.code), [
       examCardBox(ex, { highlight: true, first: true }),
       { type: 'text', text: isTomorrow
@@ -2824,7 +2845,7 @@ function buildDailyDigestFlex(type, data) {
         const dueTxt = taskDueText(t);
         bodyContents.push({
           type: 'text',
-          text: `• ${t.title}${dueTxt ? ` (${dueTxt})` : ''}`,
+          text: `• ${userText(t.title)}${dueTxt ? ` (${dueTxt})` : ''}`,
           size: 'xs',
           color: '#4B5563',
           wrap: true,
@@ -3095,7 +3116,7 @@ function buildAiEventCreatedFlex(events, summary = '', sourceLabel = 'AI Assista
         },
         {
           type: 'text',
-          text: `📌 ${ev.title}`,
+          text: `📌 ${userText(ev.title)}`,
           size: 'sm',
           weight: 'bold',
           color: '#0F172A',
@@ -3103,7 +3124,7 @@ function buildAiEventCreatedFlex(events, summary = '', sourceLabel = 'AI Assista
           margin: 'xs'
         },
         ...(ev.location ? [
-          { type: 'text', text: `📍 สถานที่: ${ev.location}`, size: 'xxs', color: '#64748B', wrap: true }
+          { type: 'text', text: `📍 สถานที่: ${userText(ev.location)}`, size: 'xxs', color: '#64748B', wrap: true }
         ] : []),
         ...(ev.notes ? [
           { type: 'text', text: `📝 ${ev.notes}`, size: 'xxs', color: '#94A3B8', wrap: true }
@@ -3175,7 +3196,7 @@ function buildAiSolutionFlex(aiResult, fileRecord) {
       margin: 'xs',
       contents: [
         { type: 'text', text: '💡 คำอธิบาย & การคำนวณ / สรุป:', size: 'xs', weight: 'bold', color: '#6D28D9' },
-        { type: 'text', text: rawText.slice(0, 1000), size: 'xs', color: '#1F2937', wrap: true, margin: 'xs' }
+        { type: 'text', text: userText(rawText.slice(0, 1000)), size: 'xs', color: '#1F2937', wrap: true, margin: 'xs' }
       ]
     });
   }
@@ -3192,7 +3213,7 @@ function buildAiSolutionFlex(aiResult, fileRecord) {
         { type: 'text', text: `📅 บันทึกลงตาราง (${aiResult.events.length} รายการ):`, size: 'xxs', weight: 'bold', color: '#047857' },
         ...aiResult.events.slice(0, 3).map(ev => ({
           type: 'text',
-          text: `• ${ev.title} (${ev.day || ''} ${ev.start || ''}-${ev.end || ''})`,
+          text: `• ${userText(ev.title)} (${ev.day || ''} ${ev.start || ''}-${ev.end || ''})`,
           size: 'xxs',
           color: '#065F46',
           wrap: true
@@ -3213,7 +3234,7 @@ function buildAiSolutionFlex(aiResult, fileRecord) {
         { type: 'text', text: `📝 เพิ่มการบ้าน/งาน (${aiResult.tasks.length} รายการ):`, size: 'xxs', weight: 'bold', color: '#B45309' },
         ...aiResult.tasks.slice(0, 3).map(t => ({
           type: 'text',
-          text: `• ${t.title} ${t.dueDate ? `(ส่ง: ${t.dueDate})` : ''}`,
+          text: `• ${userText(t.title)} ${t.dueDate ? `(ส่ง: ${userText(t.dueDate)})` : ''}`,
           size: 'xxs',
           color: '#92400E',
           wrap: true
@@ -3232,7 +3253,7 @@ function buildAiSolutionFlex(aiResult, fileRecord) {
       margin: 'sm',
       alignItems: 'center',
       contents: [
-        { type: 'text', text: `☁️ บันทึกไฟล์แล้ว: ${fileRecord.name.slice(0, 24)}`, size: 'xxs', color: '#64748B', flex: 1 }
+        { type: 'text', text: `☁️ บันทึกไฟล์แล้ว: ${userText(fileRecord.name.slice(0, 24))}`, size: 'xxs', color: '#64748B', flex: 1 }
       ]
     });
   }
@@ -3284,7 +3305,7 @@ function buildFileSavedFlex(fileRecord, aiSummary) {
 
   return {
     type: 'flex',
-    altText: `📁 บันทึกไฟล์เข้าคลังเอกสาร: ${fileRecord.name}`,
+    altText: `📁 บันทึกไฟล์เข้าคลังเอกสาร: ${userText(fileRecord.name)}`,
     contents: {
       type: 'bubble',
       header: {
@@ -3310,7 +3331,7 @@ function buildFileSavedFlex(fileRecord, aiSummary) {
             cornerRadius: 'md',
             paddingAll: '12px',
             contents: [
-              { type: 'text', text: `📄 ${fileRecord.name}`, weight: 'bold', size: 'sm', color: '#0369A1', wrap: true },
+              { type: 'text', text: `📄 ${userText(fileRecord.name)}`, weight: 'bold', size: 'sm', color: '#0369A1', wrap: true },
               ...(sizeKb ? [{ type: 'text', text: `ขนาด: ${sizeKb} | อัปโหลดเมื่อ: ${fileRecord.uploadedAt.slice(0, 10)}`, size: 'xxs', color: '#0284C7', margin: 'xs' }] : [])
             ]
           },
@@ -3324,7 +3345,7 @@ function buildFileSavedFlex(fileRecord, aiSummary) {
               margin: 'xs',
               contents: [
                 { type: 'text', text: '📖 สรุปเนื้อหาโดย AI:', size: 'xxs', weight: 'bold', color: '#475569' },
-                { type: 'text', text: aiSummary.slice(0, 600), size: 'xs', color: '#334155', wrap: true, margin: 'xs' }
+                { type: 'text', text: userText(aiSummary.slice(0, 600)), size: 'xs', color: '#334155', wrap: true, margin: 'xs' }
               ]
             }
           ] : [])
@@ -3646,7 +3667,7 @@ function buildQuickNoteFlex(notes) {
         layout: 'vertical',
         flex: 5,
         contents: [
-          { type: 'text', text: `📌 ${i + 1}. ${n.text || n.title}`, size: 'xs', weight: 'bold', color: '#854D0E', wrap: true },
+          { type: 'text', text: `📌 ${i + 1}. ${userText(n.text || n.title)}`, size: 'xs', weight: 'bold', color: '#854D0E', wrap: true },
           ...(n.createdAt ? [{ type: 'text', text: `${n.createdAt.slice(0, 10)}`, size: 'xxs', color: '#A16207', margin: 'xs' }] : [])
         ]
       },
@@ -3737,16 +3758,16 @@ function buildTaskReminderFlex(kind, tasks) {
     backgroundColor: tone === 'danger' ? U.C.dangerSoft : U.C.accentSoft, borderWidth: '1px', borderColor: tone === 'danger' ? '#F4C9C4' : '#F1D3BF',
     contents: [
       { type: 'box', layout: 'vertical', flex: 1, contents: [
-        { type: 'text', text: t.title || t.text || 'งาน', size: 'sm', weight: 'bold', color: U.C.ink, wrap: true },
+        { type: 'text', text: userText(t.title || t.text) || 'งาน', size: 'sm', weight: 'bold', color: U.C.ink, wrap: true },
         { type: 'text', text: taskDueText(t) || '', size: 'xs', weight: 'bold', color: tone === 'danger' ? U.C.danger : U.C.accent, wrap: true, margin: 'xs' }
       ] },
       { type: 'button', flex: 0, height: 'sm', style: 'secondary', gravity: 'center',
-        action: { type: 'postback', label: 'เสร็จ', data: `action=done_task&id=${t.id}`, displayText: `ส่ง "${String(t.title || 'งาน').slice(0, 30)}" แล้ว` } }
+        action: { type: 'postback', label: 'เสร็จ', data: `action=done_task&id=${t.id}`, displayText: `ส่ง "${userText(String(t.title || 'งาน').slice(0, 30))}" แล้ว` } }
     ]
   }));
   return {
     type: 'flex',
-    altText: `${titles[kind]}: ${tasks.map(t => t.title).join(', ').slice(0, 300)}`,
+    altText: `${titles[kind]}: ${userText(tasks.map(t => t.title).join(', ').slice(0, 300))}`,
     contents: U.bubble({
       eyebrow: 'DEADLINE',
       title: titles[kind],
@@ -3779,7 +3800,7 @@ function buildPendingTasksFlex(tasks) {
       contents: [
         {
           type: 'box', layout: 'vertical', flex: 1, contents: [
-            { type: 'text', text: `${no}. ${t.title || t.text || 'งาน'}`, size: 'sm', weight: 'bold', color: U.C.ink, wrap: true },
+            { type: 'text', text: `${no}. ${userText(t.title || t.text || 'งาน')}`, size: 'sm', weight: 'bold', color: U.C.ink, wrap: true },
             { type: 'text', text: taskDueText(t) || 'ไม่มีวันส่ง', size: 'xs', weight: late || soon ? 'bold' : 'regular', color: late ? U.C.danger : soon ? U.C.accent : U.C.muted, wrap: true, margin: 'xs' }
           ]
         },
@@ -4270,6 +4291,32 @@ function buildStudyFocusRoutineFlex() {
   };
 }
 
+// Language switch confirmation, written in the language just chosen
+function buildLanguageSwitchedFlex(lang) {
+  const U = lineUi;
+  const en = lang === 'en';
+  return {
+    type: 'flex',
+    altText: en ? 'Language: English' : 'ภาษา: ไทย',
+    contents: U.bubble({
+      eyebrow: 'LANGUAGE',
+      title: en ? 'Switched to English' : 'เปลี่ยนเป็นภาษาไทยแล้ว',
+      subtitle: en ? 'Messages and reminders will now be in English' : 'ข้อความและการแจ้งเตือนจะเป็นภาษาไทย',
+      body: [
+        U.card([
+          { type: 'text', text: en ? 'Commands work in both languages' : 'พิมพ์คำสั่งได้ทั้งไทยและอังกฤษ', size: 'sm', weight: 'bold', color: U.C.ink, wrap: true },
+          { type: 'text', text: en ? 'e.g. "today", "exam", "tasks" or "next exam"' : 'เช่น "ตารางวันนี้", "ตารางสอบ", "งานค้าง" หรือ "today"', size: 'xs', color: U.C.muted, wrap: true, margin: 'sm' },
+          { type: 'text', text: en ? 'Type "ภาษาไทย" to switch back' : 'พิมพ์ "english" เพื่อเปลี่ยนเป็นภาษาอังกฤษ', size: 'xs', color: U.C.muted, wrap: true, margin: 'sm' }
+        ], { margin: 'none' })
+      ],
+      footer: [
+        U.msgButton(en ? 'Menu' : 'เมนู', 'menu', true),
+        en ? U.msgButton('ภาษาไทย', 'ภาษาไทย') : U.msgButton('English', 'english')
+      ]
+    })
+  };
+}
+
 function buildHelpMenuFlex() {
   const U = lineUi;
   const liffUrl = LINE_LIFF_ID ? `https://liff.line.me/${LINE_LIFF_ID}` : APP_BASE_URL;
@@ -4332,13 +4379,18 @@ function buildHelpMenuFlex() {
       ['หน่วยกิต · credits', 'สรุปหน่วยกิตเทอมนี้'],
       ['เป้าเกรด · gpa', 'แผนเก็บเกรดรายวิชา'],
       ['โฟกัส · focus', 'Pomodoro และบล็อกอ่านหนังสือ'],
-      ['โปรไฟล์ · profile', 'สถานะบัญชีและการซิงก์']
-    ], [U.msgButton('เวลาว่าง', 'freetime', true), U.msgButton('โปรไฟล์', 'profile')])
+      ['โปรไฟล์ · profile', 'สถานะบัญชีและการซิงก์'],
+      ['ภาษา · language', 'สลับไทย / English']
+    ], [U.msgButton('เวลาว่าง', 'freetime', true), U.msgButton('ภาษา / Language', 'ภาษา')])
   ];
   return {
     type: 'flex',
     altText: 'เมนูคำสั่ง E-Calendar',
-    contents: { type: 'carousel', contents: pages }
+    contents: { type: 'carousel', contents: pages },
+    quickReply: { items: [
+      { type: 'action', action: { type: 'message', label: 'English', text: 'english' } },
+      { type: 'action', action: { type: 'message', label: 'ภาษาไทย', text: 'ภาษาไทย' } }
+    ] }
   };
 }
 
@@ -4347,7 +4399,7 @@ function digestItems(sched) {
   const oneTime = sched.oneTime.map(o => ({
     start: o.start,
     end: o.end,
-    code: o.isExam ? `สอบ ${o.code}` : o.title,
+    code: o.isExam ? `สอบ ${o.code}` : userText(o.title),
     name: o.isExam ? '(Final Exam)' : '',
     room: o.isExam ? `${o.room} · ที่นั่ง ${o.seat}` : (o.room || '-')
   }));
@@ -6065,7 +6117,7 @@ const server = http.createServer(async (req, res) => {
           store[linkedUserId] = userData;
           saveStore();
           const remaining = tasks.filter(t => !t.done).length;
-          await sendLineReply(replyToken, `🎉 ทำงาน "${found.title || found.text}" เสร็จแล้วเรียบร้อย! ✨\n(เหลืองานค้างอีก ${remaining} รายการ)`);
+          await sendLineReply(replyToken, `🎉 ทำงาน "${userText(found.title || found.text)}" เสร็จแล้วเรียบร้อย! ✨\n(เหลืองานค้างอีก ${remaining} รายการ)`);
         } else {
           await sendLineReply(replyToken, '✅ บันทึกสถานะงานเรียบร้อยแล้วครับ');
         }
@@ -6279,7 +6331,7 @@ const server = http.createServer(async (req, res) => {
       } else if (aiResult.response || aiResult.solution) {
         await sendLineReply(replyToken, [buildAiSolutionFlex(aiResult, fileRecord)]);
       } else {
-        await sendLineReply(replyToken, `🗣️ ถอดเสียง: "${aiResult.transcript || aiResult.summary || ''}"\n\n✅ บันทึกข้อมูลและจัดเก็บไฟล์เสียงเข้าสู่ระบบเรียบร้อยแล้วครับ!`);
+        await sendLineReply(replyToken, `🗣️ ถอดเสียง: "${userText(aiResult.transcript || aiResult.summary || '')}"\n\n✅ บันทึกข้อมูลและจัดเก็บไฟล์เสียงเข้าสู่ระบบเรียบร้อยแล้วครับ!`);
       }
       return;
     }
@@ -6451,6 +6503,19 @@ const server = http.createServer(async (req, res) => {
 
     if (event.type === 'message' && event.message && event.message.type === 'text') {
       const text = event.message.text.trim();
+
+      // ─── 0a. Command: language / ภาษา (works before linking too) ───
+      const langMatch = text.match(/^\/?(?:(english|eng\s*mode|ภาษาอังกฤษ|lang(?:uage)?\s*en)|(ภาษาไทย|thai|ไทย|lang(?:uage)?\s*th)|(language|lang|ภาษา|เปลี่ยนภาษา))$/i);
+      if (langMatch && lineUserId) {
+        const current = getLineLang(lineUserId);
+        const next = langMatch[1] ? 'en' : langMatch[2] ? 'th' : (current === 'en' ? 'th' : 'en');
+        if (!store._lineLang) store._lineLang = {};
+        store._lineLang[lineUserId] = next;
+        saveStore();
+        dbAdapter.saveSystemAuth().catch(() => {});
+        await sendLineReply(replyToken, [buildLanguageSwitchedFlex(next)]);
+        return;
+      }
 
       // ─── 1. Command: /link <key> or ผูกบัญชี <key> ───
       const linkMatch = text.match(/^\/?(link|ผูก|ผูกบัญชี)\s*([a-zA-Z0-9_-]+)/i);
@@ -6797,7 +6862,7 @@ const server = http.createServer(async (req, res) => {
             await dbAdapter.saveUserData(linkedUserId, userData);
             store[linkedUserId] = userData;
             saveStore();
-            await sendLineReply(replyToken, `🎉 เยี่ยมมากครับ! ทำงาน "${finishedTask.title || finishedTask.text}" เสร็จเรียบร้อยแล้ว ✨\n(ไม่มีงานค้างแล้วครับ 🎉)`);
+            await sendLineReply(replyToken, `🎉 เยี่ยมมากครับ! ทำงาน "${userText(finishedTask.title || finishedTask.text)}" เสร็จเรียบร้อยแล้ว ✨\n(ไม่มีงานค้างแล้วครับ 🎉)`);
             return;
           }
           await sendLineReply(replyToken, [buildPendingTasksFlex(tasks)]);
@@ -6814,7 +6879,7 @@ const server = http.createServer(async (req, res) => {
           saveStore();
 
           const remainingCount = tasks.filter(t => !t.done).length;
-          await sendLineReply(replyToken, `🎉 เยี่ยมมากครับ! ทำงาน "${finishedTask.title || finishedTask.text}" เสร็จแล้ว ✨\n(เหลืองานค้างอีก ${remainingCount} รายการ)`);
+          await sendLineReply(replyToken, `🎉 เยี่ยมมากครับ! ทำงาน "${userText(finishedTask.title || finishedTask.text)}" เสร็จแล้ว ✨\n(เหลืองานค้างอีก ${remainingCount} รายการ)`);
         } else {
           await sendLineReply(replyToken, `❌ Task #${rawIdx} not found / ไม่พบลำดับงานที่ ${rawIdx} (พิมพ์ "tasks" หรือ "งานค้าง" เพื่อดูรายการครับ)`);
         }
@@ -7201,12 +7266,15 @@ const server = http.createServer(async (req, res) => {
           const taskSummary = tasks.map(t => `- ${t.title} ${t.dueDate ? `(ส่ง: ${t.dueDate})` : ''}`).join('\n') || 'ไม่มีงานค้าง';
 
           const aiPrompt = `คุณคือผู้ช่วย AI ประจำ E-Calendar นักศึกษา BME ตอบคำถามสั้นกระชับ เป็นกันเองและถูกต้องตามข้อมูลด้านล่างนี้:\n\n[ตารางเรียน]:\n${scheduleSummary}\n\n[งานค้าง]:\n${taskSummary}\n\n[คำถามของผู้ใช้]:\n${text}`;
-          const aiResponse = await callGeminiApi([{ role: 'user', parts: [{ text: aiPrompt }] }], 'ตอบคำถามนักศึกษาอย่างกระชับ ไม่เยิ่นเย้อ ใช้ภาษาไทยที่เป็นกันเอง มี emoji ประกอบ');
+          const replyInstruction = getLineLang(lineUserId) === 'en'
+            ? 'Answer the student briefly and in a friendly way, in English, with a few emoji.'
+            : 'ตอบคำถามนักศึกษาอย่างกระชับ ไม่เยิ่นเย้อ ใช้ภาษาไทยที่เป็นกันเอง มี emoji ประกอบ';
+          const aiResponse = await callGeminiApi([{ role: 'user', parts: [{ text: aiPrompt }] }], replyInstruction);
 
           if (aiResponse && aiResponse.text) {
             const aiTextMsg = {
               type: 'text',
-              text: `🤖 ${aiResponse.text.trim()}`,
+              text: `🤖 ${userText(aiResponse.text.trim())}`,
               quickReply: {
                 items: [
                   { type: 'action', action: { type: 'message', label: '📅 ตารางวันนี้', text: 'today' } },
@@ -7290,7 +7358,7 @@ const server = http.createServer(async (req, res) => {
       for (const event of events) {
         try {
           console.log(`⚡ Processing LINE event: [${event.type}] from [${event.source && event.source.userId}]`);
-          await handleLineEvent(event);
+          await lineEventContext.run({ lineUserId: event.source && event.source.userId }, () => handleLineEvent(event));
         } catch (eventErr) {
           console.error('❌ LINE handleLineEvent error:', eventErr);
         }
