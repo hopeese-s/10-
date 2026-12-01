@@ -4,6 +4,7 @@
 // ============================================================
 
 const { applyLineTheme, markThemed, ui: lineUi } = require('./services/lineTheme');
+const { parseDueDate, dueLabel } = require('./services/dueDate');
 const http = require('http');
 const https = require('https');
 const dns = require('dns');
@@ -878,6 +879,46 @@ function getScheduleForDate(userId, userData, dateStr, curriculum, routines) {
   return { day, classes, oneTime, weekly, routines: routineList, classesEnded: !classesActiveOn(userId, dateStr) };
 }
 
+// ─── Task deadlines ───
+// A task's due date as { date, time }: the date parsed when it was added (dueAt/dueTime),
+// or, for older tasks, the typed text read again relative to the day it was added.
+function bangkokDateOf(iso) {
+  const d = iso ? new Date(iso) : new Date();
+  return (isNaN(d) ? new Date() : d).toLocaleDateString('en-CA', { timeZone: 'Asia/Bangkok' });
+}
+
+function taskDue(task) {
+  if (!task) return null;
+  if (task.dueAt && /^\d{4}-\d{2}-\d{2}$/.test(task.dueAt)) return { date: task.dueAt, time: task.dueTime || null };
+  return parseDueDate(task.dueDate, bangkokDateOf(task.createdAt));
+}
+
+// Store the parsed deadline on a new task so reminders never depend on re-reading the text
+function withParsedDue(task) {
+  const due = parseDueDate(task.dueDate, bangkokDateOf(task.createdAt));
+  if (due) { task.dueAt = due.date; task.dueTime = due.time || ''; }
+  return task;
+}
+
+function isTaskOpen(t) { return !!t && !t.done; }
+
+// Friendly due text for messages; falls back to what was typed when it can't be read
+function taskDueText(t) {
+  const due = taskDue(t);
+  if (due) return dueLabel(due, bangkokDateStr(0));
+  return t.dueDate ? `ส่ง ${t.dueDate}` : '';
+}
+
+// Open tasks sorted: overdue and soonest first, no-deadline last
+function sortTasksByDue(tasks) {
+  return [...tasks].sort((a, b) => {
+    const da = taskDue(a), db = taskDue(b);
+    const ka = da ? da.date + (da.time || '23:59') : '9999';
+    const kb = db ? db.date + (db.time || '23:59') : '9999';
+    return ka.localeCompare(kb);
+  });
+}
+
 // Apple Calendar text: no emoji, RFC 5545 escaping (\\ ; , and newlines)
 function icsText(str) {
   return String(str || '')
@@ -1183,6 +1224,38 @@ async function generateIcsCalendar(userId, includeRoutines = false, includeStudy
       ics.push('END:VALARM');
     }
 
+    ics.push('END:VEVENT');
+  });
+
+  // 6. Task deadlines (not done yet): all-day on the due date, or the 30 minutes up to a due time.
+  //    Alert 20:00 the night before (all-day) or 1 hour before the due time.
+  (userCustom.tasks || userCustom.todos || []).filter(isTaskOpen).forEach(t => {
+    const due = taskDue(t);
+    if (!due || !t.id) return;
+    const uid = `ecal-task-${userId || 'default'}-${t.id}@daily-study.app`;
+    const summary = icsText(`ส่ง: ${t.title || t.text || 'งาน'}`);
+    ics.push('BEGIN:VEVENT');
+    ics.push(`UID:${uid}`);
+    ics.push(`DTSTAMP:${nowStamp}`);
+    if (due.time) {
+      const endMin = hhmmToMin(due.time);
+      const startMin = Math.max(0, endMin - 30);
+      const hm = x => `${String(Math.floor(x / 60)).padStart(2, '0')}:${String(x % 60).padStart(2, '0')}`;
+      ics.push(`DTSTART;TZID=Asia/Bangkok:${formatIcsDateTime(due.date, hm(startMin))}`);
+      ics.push(`DTEND;TZID=Asia/Bangkok:${formatIcsDateTime(due.date, due.time)}`);
+    } else {
+      ics.push(`DTSTART;VALUE=DATE:${due.date.replace(/-/g, '')}`);
+      const next = new Date(due.date + 'T00:00:00Z'); next.setUTCDate(next.getUTCDate() + 1);
+      ics.push(`DTEND;VALUE=DATE:${next.toISOString().slice(0, 10).replace(/-/g, '')}`);
+    }
+    ics.push(`SUMMARY:${summary}`);
+    ics.push(`DESCRIPTION:${icsText(`กำหนดส่ง${due.time ? ' ' + due.time : ''} (จาก E-Calendar)\nทำเสร็จแล้วพิมพ์ "เสร็จ" ใน LINE แล้วงานนี้จะหายจากปฏิทิน`)}`);
+    ics.push('STATUS:CONFIRMED');
+    ics.push('BEGIN:VALARM');
+    ics.push('ACTION:DISPLAY');
+    ics.push(`DESCRIPTION:${due.time ? 'อีก 1 ชั่วโมงต้องส่ง' : 'พรุ่งนี้ต้องส่ง'} ${summary}`);
+    ics.push(`TRIGGER:${due.time ? '-PT30M' : '-PT4H'}`);
+    ics.push('END:VALARM');
     ics.push('END:VEVENT');
   });
 
@@ -2171,68 +2244,44 @@ function buildClassroomDirectoryFlex(curriculum, studyLinks) {
 }
 
 function buildTaskAddedFlex(task, totalPending) {
+  const U = lineUi;
+  const due = taskDue(task);
+  const body = [
+    U.card([
+      { type: 'text', text: task.title || 'งาน', size: 'md', weight: 'bold', color: U.C.ink, wrap: true },
+      ...(due ? [
+        { type: 'text', text: dueLabel(due, bangkokDateStr(0)), size: 'sm', weight: 'bold', color: U.C.accent, margin: 'sm', wrap: true }
+      ] : task.dueDate ? [
+        { type: 'text', text: `ส่ง ${task.dueDate}`, size: 'sm', color: U.C.muted, margin: 'sm', wrap: true }
+      ] : [])
+    ], { margin: 'none', tone: due ? 'accent' : 'plain' })
+  ];
+  if (due) {
+    const times = ['20:00 คืนก่อนส่ง', '07:30 วันส่ง'];
+    if (due.time) times.push(`1 ชม. ก่อน ${due.time}`);
+    body.push(U.label('จะเตือนทาง LINE'));
+    body.push(U.note(times.join(' · '), 'xs'));
+  } else if (task.dueDate) {
+    body.push(U.card([
+      { type: 'text', text: 'อ่านวันส่งไม่ออก จึงยังเตือนไม่ได้', size: 'xs', weight: 'bold', color: U.C.danger, wrap: true },
+      { type: 'text', text: 'ลองพิมพ์แบบ "ส่ง 5/12", "ส่ง 5 ธ.ค.", "ส่งพรุ่งนี้" หรือ "ส่งศุกร์ 17:00"', size: 'xs', color: U.C.muted, wrap: true, margin: 'xs' }
+    ], { tone: 'danger' }));
+  } else {
+    body.push(U.note('ไม่มีวันส่ง ถ้าอยากให้เตือน พิมพ์ต่อท้ายว่า "ส่ง 5/12"'));
+  }
+  body.push(U.note(`งานค้างทั้งหมด ${totalPending} รายการ`, 'md'));
   return {
     type: 'flex',
-    altText: `✅ เพิ่มงานเรียบร้อย: ${task.title}`,
-    contents: {
-      type: 'bubble',
-      header: {
-        type: 'box',
-        layout: 'vertical',
-        backgroundColor: '#059669',
-        paddingAll: '16px',
-        contents: [
-          { type: 'text', text: 'TASK & HOMEWORK MANAGER', color: '#ffffff', size: 'xxs', weight: 'bold' },
-          { type: 'text', text: '✅ เพิ่มการบ้านสำเร็จ!', color: '#ffffff', size: 'md', weight: 'bold' }
-        ]
-      },
-      body: {
-        type: 'box',
-        layout: 'vertical',
-        paddingAll: '14px',
-        spacing: 'xs',
-        contents: [
-          {
-            type: 'box',
-            layout: 'vertical',
-            backgroundColor: '#F0FDF4',
-            cornerRadius: 'md',
-            paddingAll: '12px',
-            contents: [
-              { type: 'text', text: `📝 ${task.title}`, weight: 'bold', size: 'sm', color: '#065F46', wrap: true },
-              ...(task.dueDate ? [
-                { type: 'text', text: `⏰ กำหนดส่ง: ${task.dueDate}`, size: 'xs', color: '#DC2626', margin: 'xs', weight: 'bold' }
-              ] : [])
-            ]
-          },
-          { type: 'text', text: `💡 เหลืองานค้างทั้งหมด ${totalPending} รายการ`, size: 'xs', color: '#6B7280', margin: 'sm' }
-        ]
-      },
-      footer: {
-        type: 'box',
-        layout: 'horizontal',
-        spacing: 'sm',
-        contents: [
-          {
-            type: 'button',
-            action: { type: 'message', label: '📝 ดูงานค้าง', text: 'งานค้าง' },
-            style: 'primary',
-            color: '#059669',
-            height: 'sm'
-          },
-          {
-            type: 'button',
-            action: { type: 'message', label: '📌 ดูโน้ต', text: 'โน้ต' },
-            style: 'secondary',
-            height: 'sm'
-          }
-        ]
-      }
-    }
+    altText: `เพิ่มงานแล้ว: ${task.title}${due ? ` (${dueLabel(due, bangkokDateStr(0))})` : ''}`,
+    contents: U.bubble({
+      eyebrow: 'TASK ADDED',
+      title: 'เพิ่มงานแล้ว',
+      body,
+      footer: [U.msgButton('งานค้าง', 'งานค้าง', true), U.msgButton('โน้ต', 'โน้ต')]
+    })
   };
 }
 
-// ─── Exam messages for LINE (built from the real exam table, days left computed live) ───
 function thaiShortDate(dateStr) {
   return new Date(dateStr + 'T00:00:00Z').toLocaleDateString('th-TH', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
 }
@@ -2771,10 +2820,11 @@ function buildDailyDigestFlex(type, data) {
         color: '#1F2937',
         margin: 'sm'
       });
-      data.tasks.slice(0, 3).forEach((t, i) => {
+      sortTasksByDue(data.tasks).slice(0, 3).forEach((t, i) => {
+        const dueTxt = taskDueText(t);
         bodyContents.push({
           type: 'text',
-          text: `• ${t.title} ${t.dueDate ? `(ส่ง ${t.dueDate})` : ''}`,
+          text: `• ${t.title}${dueTxt ? ` (${dueTxt})` : ''}`,
           size: 'xs',
           color: '#4B5563',
           wrap: true,
@@ -3670,57 +3720,72 @@ function buildQuickNoteFlex(notes) {
   };
 }
 
+// Deadline reminder: kind = 'tomorrow' (20:00 the night before), 'today' (07:30),
+// 'hour' (1 hour before a due time) or 'overdue' (20:00 the day after, still not done)
+function buildTaskReminderFlex(kind, tasks) {
+  const U = lineUi;
+  const n = tasks.length;
+  const titles = {
+    tomorrow: `พรุ่งนี้ต้องส่ง ${n} งาน`,
+    today: `วันนี้ต้องส่ง ${n} งาน`,
+    hour: 'อีก 1 ชั่วโมงต้องส่งงาน',
+    overdue: `เลยกำหนดส่ง ${n} งาน`
+  };
+  const tone = kind === 'overdue' || kind === 'hour' ? 'danger' : 'accent';
+  const rows = tasks.slice(0, 6).map((t, i) => ({
+    type: 'box', layout: 'horizontal', spacing: 'md', margin: i ? 'sm' : 'none', paddingAll: '12px', cornerRadius: '12px',
+    backgroundColor: tone === 'danger' ? U.C.dangerSoft : U.C.accentSoft, borderWidth: '1px', borderColor: tone === 'danger' ? '#F4C9C4' : '#F1D3BF',
+    contents: [
+      { type: 'box', layout: 'vertical', flex: 1, contents: [
+        { type: 'text', text: t.title || t.text || 'งาน', size: 'sm', weight: 'bold', color: U.C.ink, wrap: true },
+        { type: 'text', text: taskDueText(t) || '', size: 'xs', weight: 'bold', color: tone === 'danger' ? U.C.danger : U.C.accent, wrap: true, margin: 'xs' }
+      ] },
+      { type: 'button', flex: 0, height: 'sm', style: 'secondary', gravity: 'center',
+        action: { type: 'postback', label: 'เสร็จ', data: `action=done_task&id=${t.id}`, displayText: `ส่ง "${String(t.title || 'งาน').slice(0, 30)}" แล้ว` } }
+    ]
+  }));
+  return {
+    type: 'flex',
+    altText: `${titles[kind]}: ${tasks.map(t => t.title).join(', ').slice(0, 300)}`,
+    contents: U.bubble({
+      eyebrow: 'DEADLINE',
+      title: titles[kind],
+      subtitle: kind === 'overdue' ? 'ถ้าส่งแล้ว กด "เสร็จ" เพื่อหยุดเตือน' : 'ส่งแล้วกด "เสร็จ" ได้เลย',
+      body: rows,
+      footer: [U.msgButton('งานค้างทั้งหมด', 'งานค้าง', true)]
+    })
+  };
+}
+
 function buildPendingTasksFlex(tasks) {
-  const pending = (tasks || []).filter(t => !t.done && !t.completed);
+  const U = lineUi;
+  const all = tasks || [];
+  // "เสร็จ N" counts among tasks not done, in saved order: show that same number
+  const pending = all.filter(t => !t.done);
+  const openIndex = new Map(pending.map((t, i) => [t, i + 1]));
+  const sorted = sortTasksByDue(pending);
+  const today = bangkokDateStr(0);
+  const overdue = sorted.filter(t => { const d = taskDue(t); return d && d.date < today; }).length;
 
-  const items = (pending.length === 0) ? [
-    {
-      type: 'box',
-      layout: 'vertical',
-      backgroundColor: '#F0FDF4',
-      cornerRadius: 'md',
-      paddingAll: '16px',
-      alignItems: 'center',
-      contents: [
-        { type: 'text', text: '🎉 ไม่มีงานค้างในระบบ!', weight: 'bold', size: 'sm', color: '#166534' },
-        { type: 'text', text: 'พิมพ์ "+งาน <ชื่อ> ส่ง <วัน>" เพื่อจดการบ้านได้ตลอดเวลาครับ', size: 'xs', color: '#15803D', wrap: true, margin: 'xs', align: 'center' }
-      ]
-    }
-  ] : pending.slice(0, 8).map((t, i) => {
-    const taskIndex = i + 1;
-    const taskTitle = t.title || t.text || 'การบ้าน/งาน';
-    const dueDateStr = t.dueDate ? `⏰ กำหนดส่ง: ${t.dueDate}` : null;
-
+  const rows = sorted.slice(0, 8).map((t, i) => {
+    const due = taskDue(t);
+    const late = due && due.date < today;
+    const soon = due && !late && due.date <= bangkokDateStr(1);
+    const no = openIndex.get(t);
     return {
-      type: 'box',
-      layout: 'horizontal',
-      backgroundColor: '#F0FDF4',
-      cornerRadius: 'md',
-      paddingAll: '10px',
-      margin: 'xs',
-      alignItems: 'center',
+      type: 'box', layout: 'horizontal', spacing: 'md', margin: i ? 'sm' : 'none', paddingAll: '12px', cornerRadius: '12px',
+      backgroundColor: late ? U.C.dangerSoft : soon ? U.C.accentSoft : U.C.card,
+      borderWidth: '1px', borderColor: late ? '#F4C9C4' : soon ? '#F1D3BF' : U.C.line,
       contents: [
         {
-          type: 'box',
-          layout: 'vertical',
-          flex: 4,
-          contents: [
-            { type: 'text', text: `📝 ${taskIndex}. ${taskTitle}`, size: 'xs', weight: 'bold', color: '#065F46', wrap: true },
-            ...(dueDateStr ? [{ type: 'text', text: dueDateStr, size: 'xxs', color: '#DC2626', weight: 'bold', margin: 'xs' }] : []),
-            ...(t.createdAt ? [{ type: 'text', text: `บันทึกเมื่อ: ${t.createdAt.slice(0, 10)}`, size: 'xxs', color: '#15803D', margin: 'xs' }] : [])
+          type: 'box', layout: 'vertical', flex: 1, contents: [
+            { type: 'text', text: `${no}. ${t.title || t.text || 'งาน'}`, size: 'sm', weight: 'bold', color: U.C.ink, wrap: true },
+            { type: 'text', text: taskDueText(t) || 'ไม่มีวันส่ง', size: 'xs', weight: late || soon ? 'bold' : 'regular', color: late ? U.C.danger : soon ? U.C.accent : U.C.muted, wrap: true, margin: 'xs' }
           ]
         },
         {
-          type: 'button',
-          action: {
-            type: 'postback',
-            label: 'เสร็จ',
-            data: `action=done_task&id=${t.id || taskIndex}`,
-            displayText: `เสร็จ ${taskIndex}`
-          },
-          style: 'secondary',
-          height: 'sm',
-          flex: 1
+          type: 'button', flex: 0, height: 'sm', style: 'secondary', gravity: 'center',
+          action: { type: 'postback', label: 'เสร็จ', data: `action=done_task&id=${t.id || no}`, displayText: `เสร็จ ${no}` }
         }
       ]
     };
@@ -3728,36 +3793,14 @@ function buildPendingTasksFlex(tasks) {
 
   return {
     type: 'flex',
-    altText: `📝 รายการงานค้าง & การบ้าน (${pending.length} รายการ)`,
-    contents: {
-      type: 'bubble',
-      header: {
-        type: 'box',
-        layout: 'vertical',
-        backgroundColor: '#059669',
-        paddingAll: '16px',
-        contents: [
-          { type: 'text', text: 'TASK & HOMEWORK MANAGER', color: '#ffffff', size: 'xxs', weight: 'bold' },
-          { type: 'text', text: `📝 รายการงานค้าง (${pending.length} รายการ)`, color: '#ffffff', size: 'md', weight: 'bold' }
-        ]
-      },
-      body: {
-        type: 'box',
-        layout: 'vertical',
-        paddingAll: '14px',
-        spacing: 'xs',
-        contents: items
-      },
-      footer: {
-        type: 'box',
-        layout: 'horizontal',
-        spacing: 'sm',
-        contents: [
-          { type: 'button', action: { type: 'message', label: '📌 ดูโน้ต', text: 'โน้ต' }, style: 'primary', color: '#059669', height: 'sm' },
-          { type: 'button', action: { type: 'message', label: '📅 ตารางวันนี้', text: 'ตารางวันนี้' }, style: 'secondary', height: 'sm' }
-        ]
-      }
-    }
+    altText: `งานค้าง ${pending.length} รายการ${overdue ? ` · เลยกำหนด ${overdue}` : ''}`,
+    contents: U.bubble({
+      eyebrow: 'TASKS',
+      title: pending.length ? `งานค้าง ${pending.length} รายการ` : 'ไม่มีงานค้าง',
+      subtitle: overdue ? `เลยกำหนด ${overdue} รายการ` : (pending.length ? 'เรียงตามวันส่ง' : ''),
+      body: pending.length ? rows : [U.empty('พิมพ์ "+งาน ชื่องาน ส่ง 5/12" เพื่อจดงานและให้เตือนก่อนส่ง', 'none')],
+      footer: [U.msgButton('โน้ต', 'โน้ต', true), U.msgButton('ตารางวันนี้', 'ตารางวันนี้')]
+    })
   };
 }
 
@@ -4431,6 +4474,50 @@ setInterval(async () => {
         sentReminderKeys.add(key);
         console.log(`📝 [Exam-Reminder] ${when} for ${ex.code} to user [${userId}]`);
         await sendLinePush(lineUserId, [buildExamReminderFlex(ex, when)]);
+      }
+    }
+
+    // ─── 2c. Task deadline reminders ───
+    // 20:00 the night before · 07:30 on the due day · 1 hour before a due time ·
+    // 20:00 the day after if still not done. Sent like exam reminders: to anyone with a
+    // linked LINE account, even when class reminders are off.
+    {
+      const today = bangkokDateStr(0);
+      const tomorrow = bangkokDateStr(1);
+      const yesterday = bangkokDateStr(-1);
+      const nowMin = hhmmToMin(currentHHMM);
+      for (const userId of activeUserIds) {
+        const lineUserId = store._userLine && store._userLine[userId];
+        if (!lineUserId || !hasLine) continue;
+        const userData = (await dbAdapter.getUserData(userId)) || {};
+        const open = (userData.tasks || userData.todos || []).filter(isTaskOpen);
+        if (!open.length) continue;
+
+        const batches = [];
+        if (currentHHMM === '20:00') {
+          batches.push(['tomorrow', open.filter(t => { const d = taskDue(t); return d && d.date === tomorrow; })]);
+          batches.push(['overdue', open.filter(t => { const d = taskDue(t); return d && d.date === yesterday; })]);
+        }
+        if (currentHHMM === '07:30') {
+          batches.push(['today', open.filter(t => { const d = taskDue(t); return d && d.date === today; })]);
+        }
+        // 1 hour before a due time (crossing midnight moves it to the previous day)
+        batches.push(['hour', open.filter(t => {
+          const d = taskDue(t);
+          if (!d || !d.time) return false;
+          let m = hhmmToMin(d.time) - 60, date = d.date;
+          if (m < 0) { m += 1440; date = bangkokDateStr(daysUntil(d.date) - 1); }
+          return date === today && m === nowMin;
+        })]);
+
+        for (const [kind, list] of batches) {
+          if (!list.length) continue;
+          const key = `task_${kind}_${today}_${currentHHMM}_${userId}_${list.map(t => t.id).join('.')}`;
+          if (sentReminderKeys.has(key)) continue;
+          sentReminderKeys.add(key);
+          console.log(`📌 [Task-Reminder] ${kind} (${list.length}) to user [${userId}]`);
+          await sendLinePush(lineUserId, [buildTaskReminderFlex(kind, sortTasksByDue(list))]);
+        }
       }
     }
 
@@ -6162,13 +6249,13 @@ const server = http.createServer(async (req, res) => {
       if (Array.isArray(aiResult.tasks)) {
         aiResult.tasks.forEach(t => {
           if (!t.title) return;
-          userData.tasks.push({
-            id: Date.now().toString(),
+          userData.tasks.push(withParsedDue({
+            id: Date.now().toString() + Math.random().toString(36).slice(2, 5),
             title: t.title,
             dueDate: t.dueDate || '',
             done: false,
             createdAt: new Date().toISOString()
-          });
+          }));
         });
       }
 
@@ -6263,13 +6350,13 @@ const server = http.createServer(async (req, res) => {
       if (Array.isArray(aiResult.tasks)) {
         aiResult.tasks.forEach(t => {
           if (!t.title) return;
-          userData.tasks.push({
-            id: Date.now().toString(),
+          userData.tasks.push(withParsedDue({
+            id: Date.now().toString() + Math.random().toString(36).slice(2, 5),
             title: t.title,
             dueDate: t.dueDate || '',
             done: false,
             createdAt: new Date().toISOString()
-          });
+          }));
         });
       }
 
@@ -6676,13 +6763,13 @@ const server = http.createServer(async (req, res) => {
           dueDate = dateMatch[2].trim();
         }
 
-        const newTask = {
+        const newTask = withParsedDue({
           id: Date.now().toString(),
           title: title || taskOrNoteText,
           dueDate: dueDate || '',
           done: false,
           createdAt: new Date().toISOString()
-        };
+        });
 
         userData.tasks.push(newTask);
         await dbAdapter.saveUserData(linkedUserId, userData);
